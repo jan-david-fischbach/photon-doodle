@@ -179,20 +179,24 @@
         <button class="btn" id="clearB" title="Empty the box and remove lock and keep-out zones">Clear</button>
       </div>
     </div>
-    <div class="sec" id="gridSec">
-      <div id="gridRow">
-        <div class="lab">Grid <span>cell size, nm</span></div>
-        <div class="seg full" id="gridSeg"></div>
-      </div>
-      <div id="engRow" style="display:none">
-        <div class="lab" style="margin-top:6px">Engine</div>
-        <div class="seg full" id="engSeg"></div>
-      </div>
-      <div id="stats"></div>
-    </div>
     <div class="sec" id="specSec">
       <div class="specbox" id="specBox"><canvas class="plot" id="plot"></canvas><div class="note" id="specNote"></div></div>
     </div>
+    <!-- simulation settings: last in the panel, collapsed, a one-line summary when closed -->
+    <details class="simsec" id="gridSec">
+      <summary><span class="simt">Simulation</span><span id="simSum"></span></summary>
+      <div class="simbody">
+        <div id="gridRow">
+          <div class="lab">Grid <span>cell size, nm</span></div>
+          <div class="seg full" id="gridSeg"></div>
+        </div>
+        <div id="engRow" style="display:none">
+          <div class="lab" style="margin-top:6px">Engine</div>
+          <div class="seg full" id="engSeg"></div>
+        </div>
+        <div id="stats"></div>
+      </div>
+    </details>
   </aside>
 </div>
 </div>

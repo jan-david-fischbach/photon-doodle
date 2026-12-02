@@ -27,7 +27,7 @@
   const worker = new Worker('worker.js?v=3950661fbe');
   // a second worker sweeps the spectrum of the latest design, so the curve
   // follows the drawing and the optimizer without slowing either
-  const specWorker = new Worker('worker.js?v=3950661fbe');
+  const specWorker = new Worker('worker.js?v=3950661fbe', { name: 'spec' });
   let specSent = 0, specBusy = false, specStale = false, specPart = null;
   const cv = $('cv'), ctx = cv.getContext('2d');
   let li = 0, geo = null, mask = null;
@@ -37,13 +37,40 @@
   let contour = null, structDirty = true;
   let tool = 'add', brushR = 0.12, view = 'wave', showSens = false, robust = false;
   let optimizing = false, seq = 0, pending = [], undo = [];
-  // grid / engine choice (persisted): res 'auto' or r in {1, 1.25, 1.5, 2}; backend null = the worker's default
-  const RES_OPTS = [['auto', 'Auto'], [1, '50'], [1.25, '40'], [1.5, '33'], [2, '25']];
+  // grid choice: r in {1, 1.25, 1.5, 2}, every visit starts at 50 nm (r = 1);
+  // engine choice (persisted): backend null = the worker's default
+  const RES_OPTS = [[1, '50'], [1.25, '40'], [1.5, '33'], [2, '25']];
   const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
   const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* private mode */ } };
-  let resSel = (() => { const v = lsGet('odg.component.res'); return v == null || v === 'auto' || !RES_OPTS.some(o => String(o[0]) === v) ? 'auto' : +v; })();
+  let resSel = 1;
   let backendSel = lsGet('odg.component.backend') || null, backendAsked = '', specBackend = null;
-  let resShown = 'auto', backendList = ['js'], engine = 'js', keepPhi = null;
+  let resShown = 1, backendList = ['js'], engine = 'js', keepPhi = null, gpuError = null, gpuProbe = null, gpuPage = '';
+  // when WebGPU fails: where to read up on it (a fixed block under the stats
+  // line, which is redrawn every step and would swallow clicks)
+  const GPU_LINKS = {
+    chrome: ['https://developer.chrome.com/docs/web-platform/webgpu/troubleshooting-tips', 'Enable WebGPU in Chrome'],
+    report: ['https://webgpureport.org/', 'Check what your browser offers'],
+    support: ['https://github.com/gpuweb/gpuweb/wiki/Implementation-Status', 'Browser support'],
+  };
+  function showGpuHelp() {
+    let el = $('gpuHelp');
+    if (!el) {
+      const st = $('stats'); if (!st) return;
+      el = document.createElement('div'); el.id = 'gpuHelp'; st.after(el);
+    }
+    el.hidden = !gpuError;
+    if (!gpuError) return;
+    // no API at all: a browser question; else (no or only a software adapter, a failing GPU): drivers and flags
+    const keys = /navigator\.gpu missing/.test(gpuError) ? ['support', 'report'] : ['chrome', 'report'];
+    el.innerHTML = 'WebGPU help: ' + keys.map(k => `<a href="${GPU_LINKS[k][0]}" target="_blank" rel="noopener">${GPU_LINKS[k][1]}</a>`).join(' &middot; ');
+  }
+  // when the worker gets no GPU: does the page get one? (tells a blocked worker from a blocked page)
+  async function probeGpu() {
+    try {
+      const ad = navigator.gpu && await navigator.gpu.requestAdapter();
+      gpuPage = !navigator.gpu ? 'page: no navigator.gpu' : ad ? 'page: adapter ok' : 'page: no adapter either';
+    } catch (e) { gpuPage = 'page: ' + (e && e.message || e); }
+  }
   let lowered = null;                    // { from (nm), t } after an autoLowered message
   let hist = [], spec = null;
   let cursor = null, drawing = null;
@@ -207,6 +234,11 @@
   }
   // a saved engine choice is sent once per level, if the worker offers it
   function applyBackendPref() {
+    // a saved WebGPU choice on a browser where the GPU failed: WASM f32
+    if (backendSel === 'webgpu' && gpuError && engine !== 'wasm32' && backendList.includes('wasm32')) {
+      if (backendAsked !== 'wasm32') { backendAsked = 'wasm32'; worker.postMessage({ type: 'backend', name: 'wasm32' }); }
+      return;
+    }
     if (!backendSel || !backendList.includes(backendSel)) return;
     if (engine === backendSel) { backendAsked = ''; return; }
     if (backendAsked === backendSel) return;
@@ -236,7 +268,7 @@
   }
   function pickRes(v) {
     if (v === resShown) return;
-    resSel = v; lsSet('odg.component.res', String(v));
+    resSel = v;
     // keep the design: the worker re-inits the level at the new grid, then takes the old grid's phi (r = old grid) and resamples
     keepPhi = phi && geo ? { phi: Float32Array.from(phi), r: geo.r || 1 } : null;
     worker.postMessage({ type: 'level', li, res: v });
@@ -283,6 +315,8 @@
       if (m.res != null && m.res !== 'auto') resShown = m.res; else resShown = 'auto';
       backendList = m.backends || ['js'];
       engine = m.backend || 'js';
+      gpuError = m.gpuError || null; showGpuHelp();
+      if (gpuError && !gpuProbe) gpuProbe = probeGpu();
       syncSpecWorker();
       applyBackendPref();
       buildGridCtl();
@@ -308,7 +342,11 @@
     }
     if (m.type === 'state') {
       st = m;
-      if (m.backend) { engine = m.backend; if (specEngine() !== specBackend) syncSpecWorker(); }
+      if (m.gpuError !== undefined && m.gpuError !== gpuError) { gpuError = m.gpuError; showGpuHelp(); applyBackendPref(); if (gpuError && !gpuProbe) gpuProbe = probeGpu(); }
+      // the GPU came up after the level started: its button appears
+      if (m.backends && m.backends.join() !== backendList.join()) { backendList = m.backends; applyBackendPref(); buildGridCtl(); }
+      // the worker switched engine (a pick, or a fallback): move the button too
+      if (m.backend && m.backend !== engine) { engine = m.backend; if (specEngine() !== specBackend) syncSpecWorker(); buildGridCtl(); }
       const first = !phi;
       phi = m.phi; re = m.re; im = m.im;
       // ?best in the URL: a level opens with its saved best design
@@ -621,10 +659,15 @@
       bars.appendChild(bar('lost' + (multi ? ` @${Math.round(lam * 1000)}` : ''), Math.max(0, 1 - sum - m.R[l]), false, null));
     });
     drawSpark();
-    const g = geo;
+    // the closed Simulation block's one-line summary
+    const sum = $('simSum');
+    if (sum) sum.innerHTML = `${cellNm()} nm &middot; ${ENG_LABEL[engine] || engine}` +
+      (m.stepMs > 0 ? ` &middot; ${m.stepMs.toFixed(0)} ms` : '') +
+      (gpuError || m.wasmError ? ' <span class="warn" title="See the notes inside">&#9888;</span>' : '');
     $('stats').innerHTML =
-      `FDFD ${g.nx}&times;${g.ny} = ${(g.nx * g.ny).toLocaleString()} unknowns, ${cellNm()} nm cells` +
-      (g.res === 'auto' ? ' (auto)' : '') + (engine ? `, ${ENG_LABEL[engine] || engine}` : '') + '<br>' +
+      (m.gpuWarming && engine !== 'webgpu' ? 'WebGPU warming up (compiling the solver)<br>' : '') +
+      (m.wasmError ? `<span class="warn">no WASM: ${m.wasmError.replace(/[<&]/g, '')}</span><br>` : '') +
+      (gpuError ? `<span class="warn">no WebGPU: ${gpuError.replace(/[<&]/g, '')}${gpuPage ? ` (${gpuPage.replace(/[<&]/g, '')})` : ''}</span><br>` : '') +
       (lowered && performance.now() - lowered.t < 6000 ? `<span class="warn">auto-lowered from ${lowered.from} nm</span><br>` : '') +
       stepBar(m) +
       `refactor ${m.tf.toFixed(0)} ms, solves ${m.ts.toFixed(0)} ms` + (robust && optimizing ? ' (3 etch cases)' : '') +

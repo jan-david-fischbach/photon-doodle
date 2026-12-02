@@ -455,8 +455,9 @@ fn main(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) ti
     const p = (async () => {
       // tile side of the register-held inverses: 16 x 16 threads up to n = 112
       const TS = globalThis.__TS || tileSide(n);
+      // all kernels at once: the browser compiles async pipelines in parallel
       const pipes = {};
-      for (const k in SRC) {
+      await Promise.all(Object.keys(SRC).map(async k => {
         const module = dev.createShaderModule({ code: SRC[k](n, TS) });
         if (module.getCompilationInfo) {
           const info = await module.getCompilationInfo();
@@ -464,7 +465,7 @@ fn main(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) ti
           if (errs.length) throw new Error('FDFD webgpu: ' + k + ': ' + errs.map(m => m.lineNum + ': ' + m.message).join('; '));
         }
         pipes[k] = await dev.createComputePipelineAsync({ layout: K.pl, compute: { module, entryPoint: 'main' } });
-      }
+      }));
       return pipes;
     })();
     K.byN.set(n, p);
@@ -472,14 +473,20 @@ fn main(@builtin(workgroup_id) w: vec3<u32>, @builtin(local_invocation_index) ti
     return p;
   }
 
+  // compile the kernels for column height n ahead of use (resolves when done)
+  FDFD.gpuCompile = n => (K ? kernels(n).then(() => true) : Promise.resolve(false));
+
   FDFD.initWebGPU = () => {
     if (dev) return Promise.resolve(true);
     if (initP) return initP;
     initP = (async () => {
       const gpu = typeof navigator !== 'undefined' && navigator.gpu;
-      if (!gpu) return false;
-      const ad = await gpu.requestAdapter({ powerPreference: 'high-performance' });
-      if (!ad) return false;
+      if (!gpu) { FDFD.gpuError = 'WebGPU is not available here (navigator.gpu missing)'; return false; }
+      // (some platforms answer null to a power preference they cannot honor)
+      const ad = await gpu.requestAdapter({ powerPreference: 'high-performance' }) || await gpu.requestAdapter();
+      if (!ad) { FDFD.gpuError = 'no WebGPU adapter (GPU blocked or unsupported)'; return false; }
+      // a software adapter (SwiftShader) runs on the CPU, slower than wasm32
+      if (ad.isFallbackAdapter || (ad.info && ad.info.isFallbackAdapter)) { FDFD.gpuError = 'only a software WebGPU adapter (no GPU access)'; return false; }
       const lim = ad.limits, ai = ad.info || {};     // (info: read before requestDevice)
       const info = { vendor: ai.vendor, description: ai.description, architecture: ai.architecture };
       const maxInv = Math.min(lim.maxComputeInvocationsPerWorkgroup, 1024);

@@ -151,6 +151,7 @@ function setup(levelIndex, res, carry) {
     lambdas: L.lambdas, amp, deltas,
     neff: ports.map(pms => pms.map(pm => pm.neff)),
     r, res: S.res, backend: FDFD.backend, backends: FDFD.backends(), budgetMs,
+    gpuError: FDFD.backend === 'webgpu' ? null : FDFD.gpuError || null,
   });
   schedule();
 }
@@ -200,9 +201,9 @@ async function solveCorners(cs, withDeps) {
   for (const c of cs) rasterCorner(c, withDeps);
   const { L } = S, nl = L.lambdas.length;
   if (S.gpu) {
-    await S.gpuInit;
+    await withTimeout(S.gpuInit, 30000, 'GPU set-up (compiling the solver)');
     const t0 = FDFD.now();
-    const out = await S.gpu.solve(cs.flatMap(c => L.lambdas.map((_, l) => ({ l, eps: S.epsC[c] }))));
+    const out = await withTimeout(S.gpu.solve(cs.flatMap(c => L.lambdas.map((_, l) => ({ l, eps: S.epsC[c] })))), 10000, 'GPU solve');
     // jobs whose GPU refinement did not converge: solve them on the CPU
     for (const k of out.bad) {
       const c = cs[Math.floor(k / nl)], l = k % nl, sv = cpuSolver(l, c);
@@ -404,6 +405,8 @@ function post(res) {
     T: res.T, R: res.R, F: res.F, score: res.score, worst: res.worst, iter: S.iter,
     optimizing: S.optimizing, robust: S.robust, tf: res.tf, ts: res.ts, alpha: S.alpha,
     backend: FDFD.backend, d: D, r: S.r, stepMs: median(S.times), budgetMs, parts: S.parts,
+    gpuError: FDFD.backend === 'webgpu' ? null : FDFD.gpuError || null, wasmError: FDFD.wasmError || null,
+    gpuWarming: !!gpuWarm && wantGpu, backends: FDFD.backends(),
   };
   const tr = [phi.buffer, re.buffer, im.buffer];
   if (res.g && S.wantSens) {
@@ -514,6 +517,12 @@ async function iterate() {
     }, 40);
   }
 }
+// a GPU that never answers (a driver stuck compiling, a hung queue) must not
+// hang the game: past ms the promise rejects and the engine falls back
+function withTimeout(p, ms, what) {
+  let t;
+  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(`${what} took over ${ms / 1000} s`)), ms); })]).finally(() => clearTimeout(t));
+}
 let busy = false;
 function exclusive(fn) {
   busy = true;
@@ -526,6 +535,7 @@ function exclusive(fn) {
 function engineError(e) {
   if (FDFD.backend !== 'webgpu' || !S) { console.error(e); return; }
   console.warn('FDFD webgpu failed, falling back to wasm32:', e);
+  FDFD.gpuError = String(e && e.message || e); wantGpu = false;
   FDFD.setBackend(FDFD.backends().includes('wasm32') ? 'wasm32' : 'js');
   newSolvers();
   S.dirty = true;
@@ -592,18 +602,58 @@ const restartOpt = () => { S.capR = null; S.lastWorstC = null; S.lastF = null; S
 // The wasm engine and the WebGPU device load before the first message is
 // handled (messages wait in a queue); without them the worker runs on 'js'.
 // The default backend is the first of DEFAULT_BACKENDS that is available.
-const DEFAULT_BACKENDS = ['webgpu', 'wasm32'];
+// WebGPU is not among them: its kernels take seconds to compile on some
+// GPUs, so the game starts on the CPU and moves to the GPU once the kernels
+// are compiled and timed in the background (warmGpu). The spectrum worker
+// (name 'spec') stays on the CPU and never opens a GPU device.
+const DEFAULT_BACKENDS = ['wasm32'];
+const isSpec = self.name === 'spec';
+let wantGpu = false;                   // move to webgpu once it is warm (no other engine picked)
+let pickedEngine = false;              // the game sent a saved or clicked engine choice
+let gpuWarm = null;                    // the background warm-up, while it runs
 const RS = [1, 1.25, 1.5, 2];          // grid refinements auto resolution picks from
 let budgetMs = 110;                    // step-time budget for auto resolution (ms)
 let ready = false;
 const queue = [];
 const cal = {};                        // per backend: timing coefficients (see calibrate)
-Promise.all([FDFD.initWasm().catch(() => {}), FDFD.initWebGPU()]).then(() => {
+// the level starts as soon as the CPU engine is in; the GPU device (which
+// can take seconds to find) and its warm-up follow in the background
+// (the wasm is found next to fdfd_wasm.js; if that guess fails, at the path
+// relative to this worker)
+FDFD.initWasm().catch(() => FDFD.initWasm('engine/fdfd.wasm')).catch(e => { FDFD.wasmError = String(e && e.message || e); console.warn('FDFD wasm failed:', e); }).then(() => {
   const be = DEFAULT_BACKENDS.find(b => FDFD.backends().includes(b));
   if (be) FDFD.setBackend(be);
   ready = true;
   while (!busy && queue.length) handle(queue.shift());
+  if (!isSpec) {
+    gpuWarm = Promise.resolve();     // (shows as warming up meanwhile)
+    if (!pickedEngine) wantGpu = true;
+    FDFD.initWebGPU().then(ok => { gpuWarm = null; if (ok && wantGpu) warmGpu(); else if (S) { S.dirty = true; schedule(); } });
+  }
 });
+// background: compile the kernels (the current level's grid), then switch to
+// the GPU if no other engine was picked meanwhile (a failing first GPU step
+// falls back to the CPU through engineError). Steps keep running on the CPU until then.
+function warmGpu() {
+  gpuWarm = (async () => {
+    for (let n = 0; S && n !== S.ny;) { n = S.ny; await withTimeout(FDFD.gpuCompile(n), 120000, 'GPU set-up (compiling the solver)'); }
+    await new Promise((res, rej) => exclusive(async () => {
+      try {
+        if (wantGpu && FDFD.backend !== 'webgpu' && FDFD.backends().includes('webgpu')) {
+          FDFD.setBackend('webgpu');
+          if (S) { newSolvers(); S.dirty = true; schedule(); }
+        }
+        res();
+      } catch (e) { rej(e); }
+    }));
+    // the other levels' grids at this cell size, so a level change does not wait
+    if (S) for (const L0 of LEVELS) await FDFD.gpuCompile(self.COMPONENT_LEVELS.scale(L0, S.r).ny).catch(() => {});
+  })().catch(e => {
+    console.warn('FDFD webgpu warm-up failed, staying on the CPU:', e);
+    FDFD.gpuError = String(e && e.message || e); wantGpu = false;
+    if (S) { S.dirty = true; schedule(); }
+  }).finally(() => { gpuWarm = null; if (S) { S.dirty = true; schedule(); } });
+}
 
 const median = a => { if (!a.length) return null; const b = a.slice().sort((x, y) => x - y); return b[b.length >> 1]; };
 function freeSolvers(st) {
@@ -752,7 +802,11 @@ function handle(m) {
     const res = typeof m.res === 'number' ? m.res : 'auto';
     if (res === 'auto' && FDFD.backend === 'webgpu' && !cal.webgpu) {
       exclusive(async () => {
-        try { await calibrateGpu(); } catch (e) { console.warn('FDFD webgpu calibration failed:', e); FDFD.setBackend('wasm32'); }
+        try { await withTimeout(calibrateGpu(), 60000, 'GPU set-up (compiling the solver)'); } catch (e) {
+          console.warn('FDFD webgpu calibration failed:', e);
+          FDFD.gpuError = String(e && e.message || e);
+          FDFD.setBackend(FDFD.backends().includes('wasm32') ? 'wasm32' : 'js');
+        }
         setup(m.li, res);
       });
     }
@@ -761,6 +815,9 @@ function handle(m) {
   }
   if (m.type === 'budget') { if (m.ms > 0) budgetMs = +m.ms; if (S) { S.times = []; S.overSince = 0; } return; }
   if (m.type === 'backend') {
+    // a pick of webgpu before it is warm: switch when the warm-up is done
+    wantGpu = m.name === 'webgpu'; pickedEngine = true;
+    if (wantGpu && gpuWarm) { if (S) { S.dirty = true; schedule(); } return; }
     if (!FDFD.backends().includes(m.name) || m.name === FDFD.backend) { if (S) { S.dirty = true; schedule(); } return; }
     FDFD.setBackend(m.name);
     if (S) { newSolvers(); S.dirty = true; schedule(); }
