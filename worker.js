@@ -21,11 +21,16 @@
  * the sensitivity shown to the player) is averaged over the images of each
  * cell, and phi is re-averaged after each change to stop round-off drift.
  */
-importScripts('engine/fdfd.js?v=6f8f303061', 'engine/levelset.js?v=1a18f655e6', 'levels.js?v=5e65ac2e17');
+importScripts('engine/fdfd.js?v=6f8f303061', 'engine/fdfd_wasm.js?v=1', 'engine/levelset.js?v=1a18f655e6', 'levels.js?v=2');
 
-const { D, NC, NS, PML, LEVELS } = self.COMPONENT_LEVELS;
+const { NC, NS, LEVELS } = self.COMPONENT_LEVELS;
 const EC = NC * NC, ES = NS * NS, DE = EC - ES;
-const HW = 0.75 * D;               // smoothstep half-width for the boundary
+// Grid resolution r: the level runs on cells D = 0.05 / r um (levels.js
+// scale()). D, HW and PML follow the current level; every length the
+// optimizer uses (step sizes, smoothing, the boundary half-width) is in
+// units of D, so a finer grid takes the same physical steps.
+let D = self.COMPONENT_LEVELS.D, PML = self.COMPONENT_LEVELS.PML;
+let HW = 0.75 * D;                 // smoothstep half-width for the boundary
 const TAU = 0.5;                   // soft-min temperature of the objective (dB)
 const ASSESS_EVERY = 6;            // nominal-mode optimization: assess every n steps
 const EDGE = 0.2;                  // um: on fab-rule levels the fixed guides' profile at the box
@@ -50,8 +55,12 @@ function startPhi(L, mask, phiFixed, phi, nx, ny) {
   LS.reinit(phi, nx, ny, D, mask);
 }
 
-function setup(levelIndex) {
-  const L = LEVELS[levelIndex];
+function setup(levelIndex, res, carry) {
+  const r = typeof res === 'number' ? res : pickR(LEVELS[levelIndex]);
+  if (typeof res !== 'number') res = 'auto';
+  const L = self.COMPONENT_LEVELS.scale(LEVELS[levelIndex], r);
+  D = L.D; HW = 0.75 * D; PML = L.pml;
+  if (S) freeSolvers(S);
   const nx = L.nx, ny = L.ny, N = nx * ny;
   const [i0, i1, j0, j1] = L.design;
   const mask = new Uint8Array(N);
@@ -114,7 +123,14 @@ function setup(levelIndex) {
     lockLS: new Float64Array(N).fill(-1), keepLS: new Float64Array(N).fill(-1), anyKeep: false, 
     drawing: false, assessDue: !!R, sinceAssess: 0, assessId: 0, lastRes: null,
     edgeW, edgePhi, orbits,
+    r, res: res ?? 'auto', auto: typeof res !== 'number', times: [], overSince: 0, D,
   };
+  // a grid change carries the design (resampled) and the run state over
+  if (carry) {
+    resamplePhi(carry.phi, carry.r);
+    for (const k of ['optimizing', 'robust', 'wantSens', 'viewLam', 'speed', 'smooth', 'sigma', 'iter']) S[k] = carry[k];
+    S.alphaMax = S.speed * D; S.alpha = Math.min(0.4 * D, S.alphaMax);
+  }
   applyEdge();
   LS.raster(phi, ES, EC, HW, eps, deps);
   // incident field peak, for a fixed display gain
@@ -127,6 +143,7 @@ function setup(levelIndex) {
     type: 'level', li: levelIndex, nx, ny, d: D, pml: PML, design: L.design,
     lambdas: L.lambdas, amp, deltas,
     neff: ports.map(pms => pms.map(pm => pm.neff)),
+    r, res: S.res, backend: FDFD.backend, backends: FDFD.backends(), budgetMs,
   });
   schedule();
 }
@@ -325,6 +342,7 @@ function post(res) {
     type: 'state', li: S.li, seq: S.seq, phi, re, im, viewLam: l,
     T: res.T, R: res.R, F: res.F, score: res.score, worst: res.worst, iter: S.iter,
     optimizing: S.optimizing, robust: S.robust, tf: res.tf, ts: res.ts, alpha: S.alpha,
+    backend: FDFD.backend, d: D, r: S.r, stepMs: median(S.times), budgetMs,
   };
   const tr = [phi.buffer, re.buffer, im.buffer];
   if (res.g && S.wantSens) {
@@ -365,6 +383,7 @@ function run() {
   pending = false;
   if (!S) return;
   if (S.dirty || S.optimizing) {
+    const t0 = FDFD.now();
     S.dirty = false;
     // worst-case mode solves every corner only while optimizing or showing
     // its gradient; edits are previewed at the nominal design
@@ -380,6 +399,7 @@ function run() {
       } else S.assessDue = true;
     }
     if (S.optimizing) { step(res); S.dirty = true; }
+    track(FDFD.now() - t0);
     schedule();
   }
   if (S.rules && S.assessDue && !S.optimizing && !S.drawing && !assessTimer) {
@@ -434,6 +454,7 @@ function spectrum(phi, seq = ++specSeq, n) {
     const sol = prob.fullSolver();
     sol.setEps(eps);
     const u = sol.solve(prob.sourceVec(pms[0]));
+    sol.free();
     const P0 = prob.modalPower(pms[0], pms[0].G);
     const row = pms.map((pm, p) => p === 0 ? null : prob.modalPower(pm, prob.overlap(pm, u)) / P0);
     lams.push(lam); rows.push(row);
@@ -445,9 +466,132 @@ function spectrum(phi, seq = ++specSeq, n) {
 
 const restartOpt = () => { S.capR = null; S.lastWorstC = null; S.lastF = null; S.bestF = null; S.alphaMax = S.speed * D; S.alpha = Math.min(S.alpha, S.alphaMax); };
 
-self.onmessage = e => {
-  const m = e.data;
-  if (m.type === 'level') { setup(m.li); return; }
+// ------------------------------------------------------------- engine, grid
+// The wasm engine loads before the first message is handled (messages wait
+// in a queue); without it the worker runs on 'js'. The default backend is
+// DEFAULT_BACKEND when available.
+const DEFAULT_BACKEND = 'wasm32';
+const RS = [1, 1.25, 1.5, 2];          // grid refinements auto resolution picks from
+let budgetMs = 110;                    // step-time budget for auto resolution (ms)
+let ready = false;
+const queue = [];
+const cal = {};                        // per backend: timing coefficients (see calibrate)
+FDFD.initWasm().then(() => { FDFD.setBackend(DEFAULT_BACKEND); }, () => {}).then(() => {
+  ready = true;
+  for (const m of queue.splice(0)) handle(m);
+});
+
+const median = a => { if (!a.length) return null; const b = a.slice().sort((x, y) => x - y); return b[b.length >> 1]; };
+function freeSolvers(st) { for (const row of st.solvers) for (const s of row) if (s.free) s.free(); }
+
+// Timing model of one optimizer step at nominal: per wavelength one twisted
+// factor (variable columns x ny pivots, ny^2 work each) and two solves (N ny),
+// plus the level-set work (N). The coefficients come from timing the first
+// level at r = 1 on the current backend, once per backend.
+function calibrate() {
+  const be = FDFD.backend;
+  if (cal[be]) return cal[be];
+  const L = LEVELS[0], nx = L.nx, ny = L.ny, N = nx * ny, d = self.COMPONENT_LEVELS.D;
+  const prob = new FDFD.Problem({ x: { n: nx, d }, y: { n: ny, d }, lambda: L.lambdas[0], pml: { x0: 12, x1: 12, y0: 12, y1: 12 }, nref: NS });
+  const phi = new Float64Array(N), eps = new Float64Array(N), deps = new Float64Array(N), mask = new Uint8Array(N);
+  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) phi[j + i * ny] = LS.sdShapes((i + 0.5) * d, (j + 0.5) * d, L.fixed);
+  for (let i = L.design[0]; i < L.design[1]; i++) for (let j = L.design[2]; j < L.design[3]; j++) mask[j + i * ny] = 1;
+  LS.raster(phi, ES, EC, 0.75 * d, eps, deps);
+  const sol = prob.twistedSolver(L.design[0], L.design[1]), f = new Float64Array(2 * N);
+  f[2 * (N >> 1)] = 1;
+  sol.setEps(eps);                     // the first call also factors the fixed parts
+  const tf = [], ts = [], tl = [];
+  for (let q = 0; q < 3; q++) {
+    eps[(N >> 1) + 3] += 1e-3;
+    let t = FDFD.now(); sol.setEps(eps); tf.push(FDFD.now() - t);
+    t = FDFD.now(); sol.solve(f); ts.push(FDFD.now() - t);
+    t = FDFD.now();
+    LS.raster(phi, ES, EC, 0.75 * d, eps, deps);
+    LS.blur(deps, nx, ny, 1.2, mask); LS.curvFlow(phi, nx, ny, d, mask);
+    const t1 = FDFD.now();
+    LS.reinit(phi.slice(), nx, ny, d, mask);   // every 4th step
+    tl.push(t1 - t + 0.25 * (FDFD.now() - t1));
+  }
+  if (sol.free) sol.free();
+  const piv = (L.design[1] - L.design[0]) * ny;
+  return (cal[be] = { kf: median(tf) / (piv * ny * ny), ks: median(ts) / (N * ny), kl: median(tl) / N });
+}
+function predictMs(L0, r) {
+  const c = calibrate(), L = self.COMPONENT_LEVELS.scale(L0, r), N = L.nx * L.ny;
+  const piv = (L.design[1] - L.design[0]) * L.ny;
+  return L.lambdas.length * (c.kf * piv * L.ny * L.ny + 2 * c.ks * N * L.ny) + c.kl * N;
+}
+// the finest grid whose predicted step fits the budget
+function pickR(L0) {
+  let best = RS[0];
+  for (const r of RS) if (predictMs(L0, r) <= budgetMs) best = r;
+  return best;
+}
+
+// wall time of run(); in auto mode a median more than 25% over budget for
+// 3 s steps the grid down (never up within a level)
+function track(ms) {
+  const t = S.times;
+  t.push(ms); if (t.length > 8) t.shift();
+  if (!S.auto || t.length < 8) return;
+  const now = FDFD.now();
+  if (median(t) > 1.25 * budgetMs) {
+    if (!S.overSince) S.overSince = now;
+    else if (now - S.overSince > 3000) lowerR();
+  } else S.overSince = 0;
+}
+function lowerR() {
+  const i = RS.indexOf(S.r);
+  if (i <= 0) { S.overSince = 0; S.times = []; return; }
+  const from = S.r, to = RS[i - 1];
+  self.postMessage({ type: 'autoLowered', li: S.li, from, to });
+  rebuild(to, 'auto');
+}
+// set the level up again at grid r, carrying the design and run state
+function rebuild(r, res) {
+  const c = {
+    phi: Float64Array.from(S.phi), r: S.r, optimizing: S.optimizing, robust: S.robust, wantSens: S.wantSens,
+    viewLam: S.viewLam, speed: S.speed, smooth: S.smooth, sigma: S.sigma, iter: S.iter,
+  };
+  setup(S.li, r, c);
+  if (res === 'auto') { S.res = 'auto'; S.auto = true; }
+}
+// phi from grid r0 (nx0 x ny0 cells of D0) onto the current grid, design
+// box cells only; bilinear, then reinitialized
+function resamplePhi(src, r0) {
+  if (r0 === S.r && src.length === S.N) { for (let k = 0; k < S.N; k++) if (S.mask[k]) S.phi[k] = src[k]; return; }
+  const L0 = self.COMPONENT_LEVELS.scale(LEVELS[S.li], r0), nx0 = L0.nx, ny0 = L0.ny, d0 = L0.D;
+  if (src.length !== nx0 * ny0) return;
+  const { nx, ny, mask, phi } = S;
+  for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) {
+    const k = j + i * ny;
+    if (!mask[k]) continue;
+    const u = Math.max(0, Math.min(nx0 - 1, (i + 0.5) * D / d0 - 0.5)), v = Math.max(0, Math.min(ny0 - 1, (j + 0.5) * D / d0 - 0.5));
+    const a = Math.min(nx0 - 2, Math.floor(u)), b = Math.min(ny0 - 2, Math.floor(v)), fu = u - a, fv = v - b;
+    phi[k] = (1 - fu) * ((1 - fv) * src[b + a * ny0] + fv * src[b + 1 + a * ny0]) + fu * ((1 - fv) * src[b + (a + 1) * ny0] + fv * src[b + 1 + (a + 1) * ny0]);
+  }
+  LS.reinit(phi, nx, ny, D, mask);
+  applySym();
+}
+// new solvers on the current backend (the factorization is redone on the next solve)
+function newSolvers() {
+  freeSolvers(S);
+  const [i0, i1] = S.L.design;
+  S.solvers = S.probs.map(prob => S.deltas.map(() => prob.twistedSolver(i0, i1)));
+  S.times = []; S.overSince = 0;
+}
+
+self.onmessage = e => { if (ready) handle(e.data); else queue.push(e.data); };
+
+function handle(m) {
+  if (m.type === 'level') { setup(m.li, typeof m.res === 'number' ? m.res : 'auto'); return; }
+  if (m.type === 'budget') { if (m.ms > 0) budgetMs = +m.ms; if (S) { S.times = []; S.overSince = 0; } return; }
+  if (m.type === 'backend') {
+    if (!FDFD.backends().includes(m.name) || m.name === FDFD.backend) { if (S) { S.dirty = true; schedule(); } return; }
+    FDFD.setBackend(m.name);
+    if (S) { newSolvers(); S.dirty = true; schedule(); }
+    return;
+  }
   if (!S) return;
   switch (m.type) {
     case 'stroke':
@@ -463,7 +607,8 @@ self.onmessage = e => {
       break;
     case 'setPhi':
       S.keep = null;
-      for (let k = 0; k < S.N; k++) if (S.mask[k]) S.phi[k] = m.phi[k];
+      if (m.r != null && m.r !== S.r) resamplePhi(m.phi, m.r);
+      else for (let k = 0; k < S.N; k++) if (S.mask[k]) S.phi[k] = m.phi[k];
       if (m.reinit) LS.reinit(S.phi, S.nx, S.ny, D, S.mask);
       applySym(); applyEdge(); applyKeep();
       S.seq = m.seq; S.dirty = true; S.lastF = null; S.bestF = null;
@@ -514,4 +659,4 @@ self.onmessage = e => {
     case 'fab': if (S.rules) fabRun(); break;
   }
   schedule();
-};
+}
