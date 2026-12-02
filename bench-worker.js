@@ -1,10 +1,12 @@
-/* bench-worker.js : times the FDFD engines (js / wasm / wasm32) on a game level at several
- * grid refinements r. Messages in:  {type:'run', li, rs, engines, reps}, {type:'cancel'}.
+/* bench-worker.js : times the FDFD engines (js / wasm / wasm32 / webgpu) on a game level at
+ * several grid refinements r. webgpu: one batched solve of the forward and the adjoint
+ * source (wall time, readback included; factor ms is the GPU time when timestamps exist). Messages in:  {type:'run', li, rs, engines, reps}, {type:'cancel'}.
  * Messages out: {type:'ready', backends, wasm, note}, {type:'point', ...}, {type:'done'|'cancelled'}.
  */
 let wasmNote = '';
 try { importScripts('engine/fdfd.js'); } catch (e) { postMessage({ type: 'fatal', error: 'engine/fdfd.js: ' + e }); throw e; }
 try { importScripts('engine/fdfd_wasm.js'); } catch (e) { wasmNote = 'engine/fdfd_wasm.js not available (' + (e.message || e) + ')'; }
+try { importScripts('engine/fdfd_webgpu.js'); } catch (e) { /* no WebGPU backend */ }
 importScripts('engine/levelset.js', 'levels.js');
 
 const CL = self.COMPONENT_LEVELS, LS = self.LS || (typeof globalThis !== 'undefined' && globalThis.LS);
@@ -80,6 +82,31 @@ function measure(engine, L0, r, reps) {
   return { engine, r, d, nx: L.nx, ny: L.ny, unknowns: L.nx * L.ny, factorMs: fm, fwdMs: sm, adjMs: am, stepMs: fm + sm + am };
 }
 
+// webgpu: the GPU solver with the forward and an adjoint right-hand side, one job per solve
+async function measureGpu(L0, r, reps) {
+  const L = scaleLevel(L0, r), d = L.D || CL.D / r;
+  const eps = buildEps(L, d), [i0, i1] = L.design;
+  const prob = new FDFD.Problem({
+    x: { n: L.nx, d }, y: { n: L.ny, d }, lambda: L.lambdas[0],
+    pml: { x0: CL.PML, x1: CL.PML, y0: CL.PML, y1: CL.PML }, nref: CL.NS,
+  });
+  const pm = prob.portMode(L.ports[0], eps), src = prob.sourceVec(pm);
+  const adj = prob.addOverlapVec(prob.portMode(L.ports[1], eps), [1, 0], new Float64Array(src.length));
+  FDFD.gpuProfile = true;
+  const gs = new FDFD.GpuSolver([prob], i0, i1, [[src, adj]], 1);
+  try {
+    await gs.init(eps);
+    const w = [], g = [];
+    for (let n = -3; n < reps; n++) {         // n < 0: warm-up (pipelines, clocks)
+      const t0 = performance.now();
+      await gs.solve([{ l: 0, eps }]);
+      if (n >= 0) { w.push(performance.now() - t0); g.push(gs.gpuMs); }
+    }
+    const wm = median(w), gm = g.every(x => x > 0) ? median(g) : NaN;
+    return { engine: 'webgpu', r, d, nx: L.nx, ny: L.ny, unknowns: L.nx * L.ny, factorMs: gm, fwdMs: isNaN(gm) ? wm : wm - gm, adjMs: 0, stepMs: wm };
+  } finally { gs.free(); FDFD.gpuProfile = false; }
+}
+
 async function run(msg) {
   running = true; cancelled = false;
   const L0 = CL.LEVELS[msg.li || 0], rs = msg.rs || [1], engines = msg.engines || ['js'], reps = Math.max(1, msg.reps | 0 || 5);
@@ -91,7 +118,7 @@ async function run(msg) {
       postMessage({ type: 'start', engine, r, k, total });
       await tick();
       try {
-        const res = measure(engine, L0, r, reps);
+        const res = engine === 'webgpu' ? await measureGpu(L0, r, reps) : measure(engine, L0, r, reps);
         res.type = 'point'; res.k = ++k; res.total = total; res.level = L0.id;
         postMessage(res);
       } catch (e) {
@@ -115,6 +142,7 @@ self.onmessage = (ev) => {
   if (typeof FDFD.initWasm === 'function') {
     try { await FDFD.initWasm(); } catch (e) { note = 'initWasm failed: ' + (e.message || e); }
   } else if (!note) note = 'FDFD.initWasm missing';
+  if (typeof FDFD.initWebGPU === 'function') await FDFD.initWebGPU();
   const backends = typeof FDFD.backends === 'function' ? FDFD.backends() : ['js'];
   postMessage({
     type: 'ready', backends, note: backends.length > 1 ? '' : (note || 'wasm backends not loaded'),

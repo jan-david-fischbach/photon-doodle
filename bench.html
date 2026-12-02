@@ -6,18 +6,18 @@
 <title>FDFD engine benchmark</title>
 <link rel="stylesheet" href="assets/games.css">
 <style>
-  :root { --c-js: #8fd8ff; --c-wasm: #ffb36b; --c-wasm32: #7ee0a0; --grid: rgba(231,236,244,0.10); }
+  :root { --c-js: #8fd8ff; --c-wasm: #ffb36b; --c-wasm32: #7ee0a0; --c-webgpu: #d9a6ff; --grid: rgba(231,236,244,0.10); }
   @media (prefers-color-scheme: light) {
     :root:not([data-theme="dark"]) {
       --bg: #f6f7fa; --bg2: #ffffff; --bg3: #eceff5; --ink: #151a24; --dim: #4d586b; --faint: #7a8396;
       --hair: rgba(21,26,36,0.16); --hair2: rgba(21,26,36,0.06); --accent: #0b6fa8; --good: #1c8a4a; --warn: #b8610f; --bad: #c62f2f;
-      --c-js: #0b6fa8; --c-wasm: #c4650a; --c-wasm32: #1c8a4a; --grid: rgba(21,26,36,0.10);
+      --c-js: #0b6fa8; --c-wasm: #c4650a; --c-wasm32: #1c8a4a; --c-webgpu: #7a3db8; --grid: rgba(21,26,36,0.10);
     }
   }
   :root[data-theme="light"] {
     --bg: #f6f7fa; --bg2: #ffffff; --bg3: #eceff5; --ink: #151a24; --dim: #4d586b; --faint: #7a8396;
     --hair: rgba(21,26,36,0.16); --hair2: rgba(21,26,36,0.06); --accent: #0b6fa8; --good: #1c8a4a; --warn: #b8610f; --bad: #c62f2f;
-    --c-js: #0b6fa8; --c-wasm: #c4650a; --c-wasm32: #1c8a4a; --grid: rgba(21,26,36,0.10);
+    --c-js: #0b6fa8; --c-wasm: #c4650a; --c-wasm32: #1c8a4a; --c-webgpu: #7a3db8; --grid: rgba(21,26,36,0.10);
   }
   html, body { height: auto; }
   body { overflow: auto; }
@@ -84,12 +84,14 @@
   <div class="tw"><table id="tbl"><thead><tr>
     <th>engine</th><th>r</th><th>cell nm</th><th>unknowns</th><th>factor ms</th><th>solve ms</th><th>step ms</th><th>vs js</th>
   </tr></thead><tbody></tbody></table></div>
+  <p class="sum">webgpu: one batched solve of both sources; factor ms is the GPU time (timestamp queries,
+    when the browser offers them), solve ms the rest of the wall time (submit and readback).</p>
 </div>
 
 <script>
 'use strict';
-const COL = { js: 'var(--c-js)', wasm: 'var(--c-wasm)', wasm32: 'var(--c-wasm32)' };
-const ALL = ['js', 'wasm', 'wasm32'];
+const COL = { js: 'var(--c-js)', wasm: 'var(--c-wasm)', wasm32: 'var(--c-wasm32)', webgpu: 'var(--c-webgpu)' };
+const ALL = ['js', 'wasm', 'wasm32', 'webgpu'];
 const $ = (id) => document.getElementById(id);
 const worker = new Worker('bench-worker.js');
 let results = [], running = false, info = null, backends = ['js'], runMeta = {};

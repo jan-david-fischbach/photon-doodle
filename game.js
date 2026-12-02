@@ -196,9 +196,12 @@
   const nmOf = x => Math.round(x < 5 ? 50 / x : x);
   const cellNm = () => { const v = D * 1000; return Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1); };
   // the spectrum worker follows the main worker: same engine, same grid (the picked r, never 'auto')
+  // (the spectrum sweeps stay on the CPU: f32 wasm instead of the GPU)
+  const specEngine = () => (engine === 'webgpu' ? 'wasm32' : engine);
   function syncSpecWorker() {
     if (!geo) return;
-    if (engine !== specBackend) { specWorker.postMessage({ type: 'backend', name: engine }); specBackend = engine; }
+    const se = specEngine();
+    if (se !== specBackend) { specWorker.postMessage({ type: 'backend', name: se }); specBackend = se; }
     specWorker.postMessage({ type: 'level', li, res: geo.r || 1 });
     specBusy = false; specStale = false; specPart = null;
   }
@@ -210,7 +213,7 @@
     backendAsked = backendSel;
     worker.postMessage({ type: 'backend', name: backendSel });
   }
-  const ENG_LABEL = { js: 'JS', wasm: 'WASM', wasm32: 'WASM f32' };
+  const ENG_LABEL = { js: 'JS', wasm: 'WASM', wasm32: 'WASM f32', webgpu: 'WebGPU' };
   function segFill(box, opts, cur, onPick) {
     box.innerHTML = '';
     for (const [v, label] of opts) {
@@ -305,7 +308,7 @@
     }
     if (m.type === 'state') {
       st = m;
-      if (m.backend) { engine = m.backend; if (engine !== specBackend) syncSpecWorker(); }
+      if (m.backend) { engine = m.backend; if (specEngine() !== specBackend) syncSpecWorker(); }
       const first = !phi;
       phi = m.phi; re = m.re; im = m.im;
       // ?best in the URL: a level opens with its saved best design

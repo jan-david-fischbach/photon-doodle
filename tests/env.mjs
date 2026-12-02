@@ -1,11 +1,11 @@
 // tests/env.mjs : loads the engine scripts into Node's global scope (as a
 // page or worker would) and builds level problems the way worker.js does.
-import { createRequire } from 'module';
-import { fileURLToPath } from 'url';
-import path from 'path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 const require = createRequire(import.meta.url);
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-for (const f of ['engine/fdfd.js', 'engine/fdfd_wasm.js', 'engine/levelset.js', 'levels.js']) require(path.join(ROOT, f));
+for (const f of ['engine/fdfd.js', 'engine/fdfd_wasm.js', 'engine/fdfd_webgpu.js', 'engine/levelset.js', 'levels.js']) require(path.join(ROOT, f));
 export const FDFD = globalThis.FDFD, LS = globalThis.LS, CL = globalThis.COMPONENT_LEVELS;
 
 export const median = a => { const b = a.slice().sort((x, y) => x - y); return b[b.length >> 1]; };

@@ -123,7 +123,8 @@
 
   // the Problem factories pick the backend; JS solvers get a no-op free()
   const P = FDFD.Problem.prototype, jsFull = P.fullSolver, jsTwisted = P.twistedSolver;
-  const prec = () => (FDFD.backend === 'wasm32' ? 32 : 64);
+  // f32 factors for 'wasm32', and for the synchronous solvers under 'webgpu'
+  const prec = () => (FDFD.backend === 'wasm' ? 64 : 32);
   P.fullSolver = function () {
     return FDFD.backend === 'js' || !ex ? jsFull.call(this) : new WasmSolver(this, 'full', 0, 0, prec());
   };
